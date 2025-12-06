@@ -13,11 +13,17 @@
  
 /*  Team Information  */
 team_t team = {
-    "TJU DREAM",
-    "LIU YuXin",
-    "xinghan830@qq.com",
+   /* Team name */
+    "TJU",
+    /* First member's full name */
+    "Student",
+    /* First member's email address */
+    "student@tju.edu.cn",
+    /* Second member's full name (leave blank if none) */
     "",
+    /* Second member's email address (leave blank if none) */
     ""
+
 };
  
 //int split_parity = 1;
