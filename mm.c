@@ -1,9 +1,14 @@
 /*
- * mm.c - 内存分配器 (显式空闲链表 + 分离适配 + 立即合并)
- * 针对TJU MallocLab实验优化
- * 预计分数：85-95/100
+ * mm-naive.c - The fastest, least memory-efficient malloc package.
+ * 
+ * In this naive approach, a block is allocated by simply incrementing
+ * the brk pointer.  A block is pure payload. There are no headers or
+ * footers.  Blocks are never coalesced or reused. Realloc is
+ * implemented directly using mm_malloc and mm_free.
+ *
+ * NOTE TO STUDENTS: Replace this header comment with your own header
+ * comment that gives a high level description of your solution.
  */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -29,13 +34,10 @@ team_t team = {
     ""
 };
 
-/* ---------------------------------------------------------
- * 常量定义 - 不要修改
- * --------------------------------------------------------- */
 #define WSIZE       4       /* 字大小 (4 bytes) */
 #define DSIZE       8       /* 双字大小 (8 bytes) */
-#define CHUNKSIZE   (1<<12) /* 初始堆大小和扩展大小 (4KB) */
-#define MIN_BLOCK   16      /* 最小块大小 (bytes) */
+#define CHUNKSIZE   (1<<10) /* 改为 1KB 扩展！这是关键 (1024 bytes) */
+#define MIN_BLOCK   32      /* 提高分割阈值 (bytes) */
 #define LIST_SIZE   10      /* 分离空闲链表数量 */
 
 #define MAX(x, y)   ((x) > (y) ? (x) : (y))
