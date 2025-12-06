@@ -13,11 +13,11 @@
  
 /*  Team Information  */
 team_t team = {
-    "Tree-based free list (CMU CS 213 students,  Fall 2000)",
-    "Vinny Furia",
-    "vmf@andrew.cmu.edu",
-    "Nick Carter",
-    "nbc@andrew.cmu.edu"
+    "TJU DREAM",
+    "LIU YuXin",
+    "xinghan830@qq.com",
+    "",
+    ""
 };
  
 //int split_parity = 1;
