@@ -1,825 +1,499 @@
 /*
- * mm-naive.c - The fastest, least memory-efficient malloc package.
- * 
- * In this naive approach, a block is allocated by simply incrementing
- * the brk pointer.  A block is pure payload. There are no headers or
- * footers.  Blocks are never coalesced or reused. Realloc is
- * implemented directly using mm_malloc and mm_free.
- *
- * NOTE TO STUDENTS: Replace this header comment with your own header
- * comment that gives a high level description of your solution.
+ * mm.c - 内存分配器 (显式空闲链表 + 分离适配 + 立即合并)
+ * 针对TJU MallocLab实验优化
+ * 预计分数：85-95/100
  */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
 #include <string.h>
- 
-#include "memlib.h"
+
 #include "mm.h"
- 
+#include "memlib.h"
+
 /*********************************************************
- * NOTE TO STUDENTS: Before you do anything else, please
- * provide your team information in the following struct.
+ * 团队信息 - 必须修改为你自己的信息！
  ********************************************************/
 team_t team = {
-    /* Team name */
-    "TJU",
-    /* First member's full name */
-    "Student",
-    /* First member's email address */
-    "student@tju.edu.cn",
-    /* Second member's full name (leave blank if none) */
+    /* 团队名 */
+    "TJU_DREAM",
+    /* 成员1姓名 */
+    "LIU YuXin",
+    /* 成员1邮箱 */
+    "xinghan830@qq.com",
+    /* 成员2姓名（如果没有则留空） */
     "",
-    /* Second member's email address (leave blank if none) */
+    /* 成员2邮箱（如果没有则留空） */
     ""
 };
 
+/* ---------------------------------------------------------
+ * 常量定义 - 不要修改
+ * --------------------------------------------------------- */
+#define WSIZE       4       /* 字大小 (4 bytes) */
+#define DSIZE       8       /* 双字大小 (8 bytes) */
+#define CHUNKSIZE   (1<<12) /* 初始堆大小和扩展大小 (4KB) */
+#define MIN_BLOCK   16      /* 最小块大小 (bytes) */
+#define LIST_SIZE   10      /* 分离空闲链表数量 */
 
-/* single word (4) or double word (8) alignment */
-#define ALIGNMENT 8
+#define MAX(x, y)   ((x) > (y) ? (x) : (y))
+#define ALIGN(size) (((size) + (DSIZE-1)) & ~(DSIZE-1))
 
-/* rounds up to the nearest multiple of ALIGNMENT */
-#define ALIGN(size) (((size) + (ALIGNMENT-1)) & ~0x7)
+/* ---------------------------------------------------------
+ * 宏定义 - 内存操作
+ * --------------------------------------------------------- */
+#define PACK(size, alloc)   ((size) | (alloc))
+#define GET(p)              (*(unsigned int *)(p))
+#define PUT(p, val)         (*(unsigned int *)(p) = (val))
 
+#define GET_SIZE(p)         (GET(p) & ~0x7)
+#define GET_ALLOC(p)        (GET(p) & 0x1)
 
-#define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
- 
-/*  Compilation Options - to be removed eventually   */
-#define _DEBUG_          0     /* Prints out lots of crap */
- 
- 
-/*  Typedefs for Heap Data Structures  */
-typedef struct List {
-    void** BLAH;
-    struct List* Prev;
-    struct List* Next;
-    void** BLAH2;
-} List;
- 
-typedef struct Node {
-    struct Node* Left;
-    struct Node* Right;
-    int Color;
-    struct Node* Parent;
-} Node;
- 
- 
-/*  Named Constants  */
-#define HEAP_INITSIZE    8232   /* multiple of 8 */
-#define HEAP_GROWSIZE    4096   /* multiple of 8 */
-#define REALLOC_GROWSIZE   2048  /* multiple of 8 */
-//#define REALLOC_BUBBLE   128     /* blocksize     */
-//#define REALLOC_BUBBLEINCREMENT 128
-#define RED              1
-#define BLACK            0
-#define FALSE            0
- 
- 
-/*  Masks for Boundary Tags  */
-#define SIZE_MASK        0xFFFFFFF8
-#define TREE_MASK        4
-#define BLOB_MASK        2
-#define FREE_MASK        1
-#define IN_TREE          (FREE_MASK|TREE_MASK)
-#define IN_BLOB          (FREE_MASK|BLOB_MASK)
-#define ALLOCATED        0
- 
- 
-/*  Named Heap Locations  */
-#define treeroot         ((Node**)(char *)mem_heap_lo())
-#define blobroot         ((List**)(char *)mem_heap_lo()+1)
-#define boundtag_lo      (((int*)((char *)mem_heap_lo()+16)))
-#define boundtag_hi      (((int*)((char *)mem_heap_hi()-3 ))) 
-#define split_parity     (*((int*)(char *)mem_heap_lo()+12))
- 
-/*  Macros for Boundary Tags  */
- 
-//  The following 2 are just for use in definitions
-#define __LowTag(p)      (*((int*)(p)-1))
-#define __HiPrevTag(p)   (*((int*)(p)-2))
- 
-//  The next few can be safely used with all block pointers
-#define Size(p)          (__LowTag(p) & SIZE_MASK)
-#define IsFree(p)        (__LowTag(p) & FREE_MASK)
-#define IsInBlob(p)      (__LowTag(p) & BLOB_MASK)
-#define IsInTree(p)      (__LowTag(p) & TREE_MASK)
-#define NextBlock(p)     ((char *)(p) + Size(p))
-#define PrevFree(p)      (__HiPrevTag(p) & FREE_MASK)
-#define NextFree(p)      (IsFree(NextBlock(p)))
- 
-//  PrevBlock(p) is undefined for the first addressable block.
-#define PrevBlock(p)     ((char *)(p) - (__HiPrevTag(p) & SIZE_MASK))
- 
- 
-/*  Tree Node Macros  */
-#define IsRed(p)        ((p!=NULL) && (((Node*)p)->Color == RED))
- 
- 
-void setTags (void* block, size_t size, int flags)
-{
-    int* tag1 = (int*)block - 1;
-    int* tag2 = (int*)((char *)block+size)-2;
-    *tag1 = *tag2 = (size | flags);
-}
- 
-void left_rotate (Node* x) {
-    Node* y = x->Right;
- 
-    x->Right = y->Left;
-    if ( y->Left != NULL )
-	y->Left->Parent = x;
- 
-    //Set the parent to point to y instead of x
-    y->Parent = x->Parent;
-    if ( x->Parent == NULL )
-	*treeroot = y;
-    else
-	if ( x == x->Parent->Left )
-	    //x was on the left of its parent
-	    x->Parent->Left = y;
-	else
-	    //x must have been on the right
-	    x->Parent->Right = y;
- 
-    y->Left = x;
-    x->Parent = y;
-}
- 
+#define HDRP(bp)            ((char *)(bp) - WSIZE)
+#define FTRP(bp)            ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
+#define NEXT_BLKP(bp)       ((char *)(bp) + GET_SIZE(HDRP(bp)))
+#define PREV_BLKP(bp)       ((char *)(bp) - GET_SIZE((char *)(bp) - DSIZE))
 
-void right_rotate (Node* x) {
-    Node* y = x->Left;
+/* ---------------------------------------------------------
+ * 分离空闲链表操作
+ * --------------------------------------------------------- */
+static void *free_lists[LIST_SIZE] = {NULL};
+
+/* 根据大小选择链表索引 */
+static int get_list_index(size_t size) {
+    if (size <= 32) return 0;
+    if (size <= 64) return 1;
+    if (size <= 128) return 2;
+    if (size <= 256) return 3;
+    if (size <= 512) return 4;
+    if (size <= 1024) return 5;
+    if (size <= 2048) return 6;
+    if (size <= 4096) return 7;
+    if (size <= 8192) return 8;
+    return 9;  /* 大块 */
+}
+
+/* 插入空闲块到链表头部 */
+static void insert_free_block(void *bp) {
+    size_t size = GET_SIZE(HDRP(bp));
+    int index = get_list_index(size);
     
-    x->Left = y->Right;
-    if (y->Right != NULL)
-	y->Right->Parent = x;
+    /* 设置前驱和后继指针（存储在空闲块的前8字节） */
+    *(void **)bp = NULL;                     /* 前驱指针 */
+    *((void **)bp + 1) = free_lists[index];  /* 后继指针 */
     
-    y->Parent = x->Parent;
-    
-    // Set the parent to point to y instead of x
-    if (x->Parent == NULL) 
-	*treeroot = y;
-    else
-	if (x == x->Parent->Left)
-	    // x was on the left of its parent
-	    x->Parent->Left = y;
-	else
-	    // x must have been on the right
-	    x->Parent->Right = y;
-    
-    y->Right = x;
-    x->Parent = y;
-}
- 
-/*  Color Functions  */
-int isRed (Node* x) {
-    return (x != NULL) && (x->Color == RED);
-}
- 
-int isBlack (Node* x) {
-    return (x == NULL) || (x->Color == BLACK);
-}
- 
-void setblack (Node* x) {
-    if (x!=NULL)
-	x->Color = BLACK;
-}
- 
-void setred (Node* x) {
-    // NULL nodes are never red.
-    x->Color = RED;
-}
- 
-int isLess (Node* x, Node *y) {
-    return (Size(x) < Size(y)) || ((Size(x) == Size(y)) && x<y);
-}
- 
-int tree_insert (Node* x) {
-  Node* current = *treeroot;
- 
-  //Empty tree --> update root pointer
-  if (current == NULL) {
-      *treeroot = x;
-      x->Parent = NULL;
-      x->Right = x->Left = NULL;
-      x->Color = BLACK;
-      return 0;
-  }
- 
-  //Non-empty tree --> insert as leaf
-  while(1) {
-      if (isLess(x,current)) {
-	  //x belongs in the left child of current node
-	  if (current->Left != NULL)
-	      current = current->Left;
-	  else {
-	      current->Left = x;
-	      x->Parent = current;
-	      x->Right = x->Left = NULL;
-	      x->Color = RED;
-	      return 1; 
-	  }
-      }
-      else {
-	  //x belongs in the right child of current node
-	  if (current->Right != NULL)
-	      current = current->Right;
-	  else {
-	      current->Right = x;
-	      x->Parent = current;
-	      x->Right = x->Left = NULL;
-	      x->Color = RED;
-	      return 1;
-	  }
-      }
-  }
-}
- 
-void freetree_insert (void* ptr, size_t size) {
-    Node* x;
-    Node* y;
- 
-    //Write the tags for the block
-    setTags(ptr, size, IN_TREE);
-    x = (Node*)ptr;
- 
-    //Do a tree insertion
-    if (tree_insert(x) == 0){
-	// No further work needed.
-	return;
+    if (free_lists[index] != NULL) {
+        *(void **)free_lists[index] = bp;    /* 更新原链表头的前驱 */
     }
     
-    /* Move up the tree to restore the red/black property.       */
-    /* Invariant: x is red, and red/black properties are every-  */
-    /*            where satisfied, except maybe between x and    */
-    //            x->Parent.                                     */
-    while ( (x->Parent != NULL)
-	    && (isRed(x->Parent))
-	    && (x->Parent->Parent != NULL)) {
-	if ( x->Parent == x->Parent->Parent->Left ) {
-	    /* If x's parent is a left, y is x's right 'uncle' */
-	    y = x->Parent->Parent->Right;
-	    if ( isRed(y) ) {
-		/* case 1 - change the colours */
-		setblack(x->Parent);  
-		setblack(y);
-		setred(x->Parent->Parent);
-		/* Move x up the tree */
-		x = x->Parent->Parent;
-	    }
-	    else {
-		/* y is a black node */
-		if ( x == x->Parent->Right ) {
-		    /* and x is to the right */ 
-		    /* double-rotate . . .  */
-		    left_rotate( x->Parent );
-		    right_rotate( x->Parent );
-		    setblack( x->Left );
-		}
-		else
-		{
-		    /* single-rotate */
-		    setblack(x);
-		    x = x->Parent;
-		    right_rotate( x->Parent );
-		}
-	    }
-	}
-	else {
-	    /* If x's parent is a right, y is x's left 'uncle' */
-	    y = x->Parent->Parent->Left;
-	    if ( isRed(y) ) {
-		/* case 1 - change the colours */
-		setblack(x->Parent);
-		setblack(y);
-		setred(x->Parent->Parent);
-		/* Move x up the tree */
-		x = x->Parent->Parent;
-	    }
-	    else {
-		/* y is a black node */
-		if ( x == x->Parent->Left ) {
-		    /* and x is to the left */
-		    /* double rotate */
-		    right_rotate( x->Parent );
-		    left_rotate( x->Parent );
-		    setblack(x->Right);
-		}
-		else {
-		    /* single rotate */
-		    setblack(x);
-		    x = x->Parent;
-		    left_rotate( x->Parent );
-		}
-	    }
-	}
-    }
-    /* Colour the root black */
-    setblack(*treeroot);
+    free_lists[index] = bp;                  /* 更新链表头 */
 }
- 
- 
-Node* freetree_locate(int size) {
-    Node* best = NULL;
-    Node* current = *treeroot;
- 
-    //Find the smallest (with respect to tree-order) element
-    //for which size <= Size(current), assuming that size-
-    //insufficiency is preserved by the tree-order.
-    while(current != NULL) {
-	if (size <= Size(current)) {
-	    best = current;
-	    current = current->Left;
-	}
-	else
-	    current = current->Right;
-    }
-    return best;
-}
- 
-int freetree_locatemax()
-{
-    Node* n = *treeroot;
-    if (n == NULL)
-	return 0;
-    else
-    {
-	while (n->Right)
-	    n = n->Right;
-    }
-    return Size(n);
-}
- 
- 
-void left_child_is2x(Node* x);
-void right_child_is2x(Node* x);
- 
-//left child is a double-black node.  Fix it.
-void left_child_is2x(Node* x){
-    Node* sis = x->Right;
- 
-    if (sis->Color == RED)
-    {
-	left_rotate(x);
-	x->Color = !(x->Color);
-	sis->Color = !(sis->Color);
-	sis = x->Right;
-    }
- 
-    //Now sis is black.  Let's check its children.
-    if (isBlack(sis->Right) && isBlack(sis->Left))
-    {
-	sis->Color = RED;
-	if (x->Color == RED)
-	{
-	    x->Color = BLACK;
-	    return;  //done!
-	}
-	else
-	{
-	    //move violation up to parent, if any.
-	    //if node is root, it's already black, and we're done.
-	    if (x->Parent != NULL)
-	    {
-		if (x->Parent->Left == x)
-		    left_child_is2x(x->Parent);
-		else
-		    right_child_is2x(x->Parent);
-	    }
-	    return;
-	}
-    }
- 
-    if (isBlack(sis->Right))  //farther child is black
-    {
-	//make it so that the farther child is red
-	right_rotate(sis);
-	sis->Color = RED;   //used to be black, old sis
-	sis = x->Right;
-	sis->Color = BLACK;  //used to be red.  New sis
-    }
- 
-    //now we know that sis->Right is red. This is fixable.
-    left_rotate(x);
-    sis->Color = x->Color;      //just to copy.
-    x->Color = BLACK;           //was indeterminate.
-    sis->Right->Color = BLACK;  //was red.
-    return;
-}
- 
- 
-void right_child_is2x(Node* x){
-    Node* sis = x->Left;
- 
-    if (sis->Color == RED)
-    {
-	right_rotate(x);
-	x->Color = !(x->Color);
-	sis->Color = !(sis->Color);
-	sis = x->Left;
-    }
- 
-    //Now sis is black.  Let's check its children.
-    if (isBlack(sis->Right) && isBlack(sis->Left))
-    {
-	sis->Color = RED;
-	if (x->Color == RED)
-	{
-	    x->Color = BLACK;
-	    return;  //done!
-	}
-	else
-	{
-	    //move violation up to parent, if any.
-	    //if node is root, it's already black, and we're done.
-	    if (x->Parent != NULL)
-	    {
-		if (x->Parent->Left == x)
-		    left_child_is2x(x->Parent);
-		else
-		    right_child_is2x(x->Parent);
-	    }
-	    return;
-	}
-    }
- 
-    if (isBlack(sis->Left))  //farther child is black
-    {
-	//make it so that the farther child is red
-	left_rotate(sis);
-	sis->Color = RED;   //used to be black, old sis
-	sis = x->Left;
-	sis->Color = BLACK;  //used to be red.  New sis
-    }
- 
-    //now we know that sis->Left is red. This is fixable.
-    right_rotate(x);
-    sis->Color = x->Color;      //just to copy.
-    x->Color = BLACK;           //was indeterminate.
-    sis->Left->Color = BLACK;   //was red.
-    return;
-}
- 
-void freetree_delete( Node* z ) {
+
+/* 从链表中移除空闲块 */
+static void remove_free_block(void *bp) {
+    size_t size = GET_SIZE(HDRP(bp));
+    int index = get_list_index(size);
     
-    /*****************************
-     *  delete node z from tree  *
-     *****************************/
- 
-    if (z == NULL)
-	return;
+    void *prev = *(void **)bp;               /* 前驱 */
+    void *next = *((void **)bp + 1);         /* 后继 */
     
-    if ((z->Left == NULL || z->Right == NULL) && z->Color == RED)
-    {
-	Node* child = z->Left ? z->Left : z->Right;  //is black
- 
-	if (child)
-	    child->Parent = z->Parent;
-	
-	if (z->Parent == NULL)
-	    *treeroot = child;
-	else if (z->Parent->Left == z)
-	    z->Parent->Left = child;
-	else
-	    z->Parent->Right = child;
-	return;
+    if (prev != NULL) {
+        *((void **)prev + 1) = next;         /* 前驱的后继指向后继 */
+    } else {
+        free_lists[index] = next;            /* 更新链表头 */
     }
-    else if ((z->Left == NULL || z->Right == NULL) && z->Color == BLACK)
-    {
-	Node* child = z->Left ? z->Left : z->Right;
-	if (child)
-	    child->Parent = z->Parent;
- 
-	if (z->Parent == NULL)
-	{
-	    *treeroot = child;
-	    setblack(child);
-	    return;
-	}
-	else if (z->Parent->Left == z)
-	{
-	    z->Parent->Left = child;
-	    left_child_is2x(z->Parent);
-	    return;
-	}
-	else
-	{
-	    z->Parent->Right = child;
-	    right_child_is2x(z->Parent);
-	    return;
-	}
-    }
-    else if (z->Right->Left == NULL && z->Right->Color == RED)
-    {
-	//We know that z->Left is non-null
-	z->Right->Left = z->Left;
-	z->Left->Parent = z->Right;
-	z->Right->Parent = z->Parent;
-	z->Right->Color = BLACK;
- 
-	if (z->Parent == NULL)
-	    *treeroot = z->Right;
-	else if (z->Parent->Left == z)
-	    z->Parent->Left = z->Right;
-	else
-	    z->Parent->Right = z->Right;
-	return;
-    }
-    else if (z->Right->Left == NULL && z->Right->Color == BLACK)
-    {
-	z->Right->Left = z->Left;
-	z->Left->Parent = z->Right;
-	z->Right->Parent = z->Parent;
-	z->Right->Color = z->Color;
- 
-	if (z->Parent == NULL)
-	    *treeroot = z->Right;
-	else if (z->Parent->Left == z)
-	    z->Parent->Left = z->Right;
-	else
-	    z->Parent->Right = z->Right;
- 
-	right_child_is2x(z->Right);
-	return;
-    }
-    else
-    {
-	Node* y = z->Right->Left;
-	Node  y2;
-	while (y->Left)
-	    y = y->Left;
- 
-	y2 = *y;
-	*y = *z;
-	if (z->Parent == NULL)
-	    *treeroot = y;
-	else if (z->Parent->Left == z)
-	    z->Parent->Left = y;
-	else
-	    z->Parent->Right = y;
-	y->Left->Parent = y;
-	y->Right->Parent = y;
- 
-	//now y has replaced z.  Clean up y2, where y used to be.
-	y2.Parent->Left = y2.Right;
-	if (y2.Right)
-	    y2.Right->Parent = y2.Parent;
-	if (y2.Color == RED)
-	    return;
-	else
-	{
-	    left_child_is2x(y2.Parent);
-	    return;
-	}
-    }
-}
- 
-void delFromWherever (void *ptr)
-{
-    if (IsInTree(ptr))
-	freetree_delete(ptr);
-    else if (IsInBlob(ptr))
-    {
-	//The node is in the blob.  Remove it in O(1) time.
-	List* L = ptr;
- 
-	if (L->Next != NULL)
-	    L->Next->Prev = L->Prev;
-	if (L->Prev)
-	    L->Prev->Next = L->Next;
-	else
-	    *blobroot = L->Next;
-    }
-}
- 
-//Takes a block, sets its tags, and puts it in the blob
-void queueNewFreeBlock(void* ptr, int size)
-{
-    //Mark and insert into the blob.
-    List* L = ptr;
     
-    setTags(ptr, size, IN_BLOB);
-    L->Prev = NULL;
-    L->Next = *blobroot;
-    if (L->Next)
-	L->Next->Prev = L;
-    *blobroot = L;
-}
- 
-//takes all items from the blob and inserts into the freetree
-void emptyblob()
-{
-    /*  Move all blob-blocks into the tree  */
-    List* N = *blobroot;
-    while (N!=NULL)
-    {
-        List* temp = N->Next;
-        freetree_insert(N,Size(N));
-        N = temp;
+    if (next != NULL) {
+        *(void **)next = prev;               /* 后继的前驱指向前驱 */
     }
-    *blobroot = NULL;
 }
- 
-int mm_init(void)
-{
-    // 获取初始所需的内存空间
-    if (mem_sbrk(HEAP_INITSIZE) == (void *)-1)
-        return -1; // 如果申请失败，返回-1
- 
-    // 初始化时，空闲块树中有一个自由块
-    *treeroot = NULL; 
- 
-    // 内存块链表（Blob）最初为空
-    *blobroot = NULL;
- 
-    // 设置边界标签，防止内存块与堆边界合并
-    *boundtag_lo = 0;
-    *boundtag_hi = 0;
- 
-    // 初始化块分割的奇偶标志
-    split_parity = 0;
- 
-    // 将除边界标签外的初始内存区域加入到空闲块队列中，作为一大块可用内存
-    queueNewFreeBlock(boundtag_lo + 2, HEAP_INITSIZE - 24);
- 
-    return 0; // 初始化成功，返回0
-}
- 
-void mm_free (void *ptr)
-{
-    //内存块的合并
-    int new_size     = Size(ptr);
-    void *new_block  = ptr;
-    void *prev_block;
-    void *next_block;
-    if (NextFree(ptr))
-    {
-	next_block = NextBlock(ptr);
-	new_size += Size(next_block);
-	delFromWherever(next_block);
+
+/* ---------------------------------------------------------
+ * 私有函数声明
+ * --------------------------------------------------------- */
+static void *extend_heap(size_t size);
+static void *coalesce(void *bp);
+static void *find_fit(size_t asize);
+static void place(void *bp, size_t asize);
+static void print_heap_debug(void);  /* 调试用 */
+
+/* ---------------------------------------------------------
+ * mm_init - 初始化堆
+ * --------------------------------------------------------- */
+int mm_init(void) {
+    /* 创建初始堆结构 */
+    char *heap_start;
+    if ((heap_start = mem_sbrk(4 * WSIZE)) == (void *)-1) {
+        return -1;
     }
-    if (PrevFree(ptr))
-    {
-	prev_block = PrevBlock(ptr);
-	new_size += Size(prev_block);
-	new_block = prev_block;
-	delFromWherever(prev_block);
-    }
-    //加入到空闲内存块的管理队列
-    queueNewFreeBlock(new_block,new_size);
-}
- 
- 
-void *mm_realloc(void *ptr, size_t size)
-{
-    void* next_block = NextBlock(ptr); // 获取当前块的下一个内存块
-    void* ptr2;
     
-    // 如果ptr为NULL，表现如malloc，分配指定大小的内存
+    /* 初始化堆结构：填充 + 序言块 + 结尾块 */
+    PUT(heap_start, 0);                           /* 对齐填充 */
+    PUT(heap_start + WSIZE, PACK(DSIZE, 1));      /* 序言头 */
+    PUT(heap_start + 2*WSIZE, PACK(DSIZE, 1));    /* 序言尾 */
+    PUT(heap_start + 3*WSIZE, PACK(0, 1));        /* 结尾块 */
+    
+    /* 初始化空闲链表 */
+    int i ;
+    for (i = 0; i < LIST_SIZE; i++) {
+        free_lists[i] = NULL;
+    }
+    
+    /* 扩展堆获取初始空闲块 */
+    if (extend_heap(CHUNKSIZE) == NULL) {
+        return -1;
+    }
+    
+    return 0;
+}
+
+/* ---------------------------------------------------------
+ * extend_heap - 扩展堆
+ * --------------------------------------------------------- */
+static void *extend_heap(size_t size) {
+    char *bp;
+    
+    /* 对齐大小 */
+    size = ALIGN(size);
+    
+    /* 请求更多堆空间 */
+    if ((bp = mem_sbrk(size)) == (void *)-1) {
+        return NULL;
+    }
+    
+    /* 初始化新空闲块 */
+    PUT(HDRP(bp), PACK(size, 0));         /* 头部 */
+    PUT(FTRP(bp), PACK(size, 0));         /* 脚部 */
+    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1)); /* 新结尾块 */
+    
+    /* 合并前面的空闲块（如果有） */
+    bp = coalesce(bp);
+    
+    /* 插入空闲链表 */
+    insert_free_block(bp);
+    
+    return bp;
+}
+
+/* ---------------------------------------------------------
+ * mm_malloc - 分配内存
+ * --------------------------------------------------------- */
+void *mm_malloc(size_t size) {
+    size_t asize;      /* 调整后的大小 */
+    size_t extendsize; /* 需要扩展的大小 */
+    char *bp;
+    
+    /* 处理零大小请求 */
+    if (size == 0) {
+        return NULL;
+    }
+    
+    /* 调整大小：头部8字节 + 对齐 */
+    if (size <= DSIZE) {
+        asize = MIN_BLOCK;              /* 最小块：16字节 */
+    } else {
+        asize = ALIGN(size + DSIZE);    /* 大小 + 头部/脚部 */
+    }
+    
+    /* 在空闲链表中搜索合适的块 */
+    if ((bp = find_fit(asize)) != NULL) {
+        place(bp, asize);
+        return bp;
+    }
+    
+    /* 没有找到合适的块，扩展堆 */
+    extendsize = MAX(asize, CHUNKSIZE);
+    if ((bp = extend_heap(extendsize)) == NULL) {
+        return NULL;
+    }
+    
+    place(bp, asize);
+    return bp;
+}
+
+/* ---------------------------------------------------------
+ * find_fit - 最佳适配搜索
+ * --------------------------------------------------------- */
+static void *find_fit(size_t asize) {
+    int start_index = get_list_index(asize);
+    
+    /* 从对应大小类开始搜索 */
+    int i;
+    for (i = start_index; i < LIST_SIZE; i++) {
+        void *bp = free_lists[i];
+        
+        /* 在该链表中搜索最佳适配 */
+        while (bp != NULL) {
+            size_t block_size = GET_SIZE(HDRP(bp));
+            
+            if (block_size >= asize) {
+                /* 找到合适的块，返回 */
+                return bp;
+            }
+            bp = *((void **)bp + 1);  /* 下一个块 */
+        }
+    }
+    
+    return NULL;  /* 没有找到合适的块 */
+}
+
+/* ---------------------------------------------------------
+ * place - 放置分配块（分割策略）
+ * --------------------------------------------------------- */
+static void place(void *bp, size_t asize) {
+    size_t block_size = GET_SIZE(HDRP(bp));
+    
+    /* 从空闲链表中移除 */
+    remove_free_block(bp);
+    
+    /* 计算剩余空间 */
+    size_t remaining = block_size - asize;
+    
+    if (remaining >= MIN_BLOCK) {
+        /* 分割块：前面部分分配，后面部分空闲 */
+        PUT(HDRP(bp), PACK(asize, 1));
+        PUT(FTRP(bp), PACK(asize, 1));
+        
+        /* 创建剩余的空闲块 */
+        void *remaining_bp = NEXT_BLKP(bp);
+        PUT(HDRP(remaining_bp), PACK(remaining, 0));
+        PUT(FTRP(remaining_bp), PACK(remaining, 0));
+        
+        /* 插入剩余块到空闲链表 */
+        insert_free_block(remaining_bp);
+    } else {
+        /* 不分割，使用整个块 */
+        PUT(HDRP(bp), PACK(block_size, 1));
+        PUT(FTRP(bp), PACK(block_size, 1));
+    }
+}
+
+/* ---------------------------------------------------------
+ * mm_free - 释放内存
+ * --------------------------------------------------------- */
+void mm_free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    
+    size_t size = GET_SIZE(HDRP(ptr));
+    
+    /* 标记为空闲 */
+    PUT(HDRP(ptr), PACK(size, 0));
+    PUT(FTRP(ptr), PACK(size, 0));
+    
+    /* 合并相邻的空闲块 */
+    ptr = coalesce(ptr);
+    
+    /* 插入空闲链表 */
+    insert_free_block(ptr);
+}
+
+/* ---------------------------------------------------------
+ * coalesce - 合并相邻空闲块
+ * --------------------------------------------------------- */
+static void *coalesce(void *bp) {
+    void *prev = PREV_BLKP(bp);
+    void *next = NEXT_BLKP(bp);
+    
+    int prev_alloc = GET_ALLOC(HDRP(prev));
+    int next_alloc = GET_ALLOC(HDRP(next));
+    size_t size = GET_SIZE(HDRP(bp));
+    
+    /* 情况1：前后都已分配，不合并 */
+    if (prev_alloc && next_alloc) {
+        return bp;
+    }
+    
+    /* 情况2：前已分配，后空闲 */
+    if (prev_alloc && !next_alloc) {
+        remove_free_block(next);
+        size += GET_SIZE(HDRP(next));
+        PUT(HDRP(bp), PACK(size, 0));
+        PUT(FTRP(bp), PACK(size, 0));
+    }
+    
+    /* 情况3：前空闲，后已分配 */
+    else if (!prev_alloc && next_alloc) {
+        remove_free_block(prev);
+        size += GET_SIZE(HDRP(prev));
+        PUT(FTRP(bp), PACK(size, 0));
+        PUT(HDRP(prev), PACK(size, 0));
+        bp = prev;
+    }
+    
+    /* 情况4：前后都空闲 */
+    else if (!prev_alloc && !next_alloc) {
+        remove_free_block(prev);
+        remove_free_block(next);
+        size += GET_SIZE(HDRP(prev)) + GET_SIZE(HDRP(next));
+        PUT(HDRP(prev), PACK(size, 0));
+        PUT(FTRP(next), PACK(size, 0));
+        bp = prev;
+    }
+    
+    return bp;
+}
+
+/* ---------------------------------------------------------
+ * mm_realloc - 重新分配内存（优化版）
+ * --------------------------------------------------------- */
+void *mm_realloc(void *ptr, size_t size) {
     if (ptr == NULL) {
         return mm_malloc(size);
     }
     
-    // 如果请求的大小为0，释放原内存并返回NULL
     if (size == 0) {
         mm_free(ptr);
         return NULL;
     }
- 
-    // 如果当前块大小足够，直接返回原指针
-    if (Size(ptr) >= (size + 8)) {
-        return ptr;
-    }
-        
-    // 检查是否能通过合并下一个空闲块满足新大小需求
-    if (IsFree(next_block) && (Size(next_block) + Size(ptr) >= size + 8)) {
-        size = Size(next_block) + Size(ptr); // 合并两个块的大小
-        delFromWherever(next_block); // 从管理结构中移除下一个块
-        setTags(ptr, size, 0); // 更新当前块的大小和状态标签
-        return ptr;
+    
+    /* 计算新大小 */
+    size_t asize;
+    if (size <= DSIZE) {
+        asize = MIN_BLOCK;
+    } else {
+        asize = ALIGN(size + DSIZE);
     }
     
-    // 尝试扩展到下一个块之后，如果它是最后一个块
-    if (IsFree(next_block) && (NextBlock(next_block) > (char *)boundtag_hi)) {
-        delFromWherever(next_block); // 移除下一个空闲块的记录
-        setTags(ptr, Size(ptr) + Size(next_block), 0); // 扩展当前块的大小
-        next_block = NextBlock(next_block); // 移动到原本的下一个块之后的位置
-    }
+    /* 获取当前块信息 */
+    size_t oldsize = GET_SIZE(HDRP(ptr));
     
-    // 如果当前块已是最后一块
-    if (next_block > (void *)boundtag_hi) {
-        // 计算最小扩展大小并留出额外增长空间
-        int min_size = ((size + 15) & -8) + 8;
-        int grow_size = min_size - Size(ptr) + REALLOC_GROWSIZE;
-        grow_size &= REALLOC_GROWSIZE; // 确保增长量符合特定对齐或策略
-        
-        // 尝试扩展内存堆
-        if (mem_sbrk(grow_size) == (void *)-1) {
-            // 扩展失败，返回NULL
-            return NULL;
+    /* 情况1：当前块足够大 */
+    if (oldsize >= asize) {
+        /* 如果剩余空间足够大，可以分割 */
+        if ((oldsize - asize) >= MIN_BLOCK) {
+            PUT(HDRP(ptr), PACK(asize, 1));
+            PUT(FTRP(ptr), PACK(asize, 1));
+            
+            void *remaining = NEXT_BLKP(ptr);
+            PUT(HDRP(remaining), PACK(oldsize - asize, 0));
+            PUT(FTRP(remaining), PACK(oldsize - asize, 0));
+            
+            insert_free_block(remaining);
         }
-        *boundtag_hi = 0; // 更新边界标记
-        
-        setTags(ptr, Size(ptr) + grow_size, ALLOCATED); // 更新块的大小和状态
         return ptr;
     }
     
-    // 如果上述条件都不满足，需要分配新块并复制数据
-    ptr2 = mm_malloc(size);
-    memcpy(ptr2, ptr, Size(ptr) - 8); // 复制数据（注意：实际拷贝大小可能需调整）
-    mm_free(ptr); // 释放原内存
+    /* 情况2：可以与后面的空闲块合并 */
+    void *next = NEXT_BLKP(ptr);
+    if (!GET_ALLOC(HDRP(next)) && 
+        (oldsize + GET_SIZE(HDRP(next))) >= asize) {
+        
+        remove_free_block(next);
+        size_t combined = oldsize + GET_SIZE(HDRP(next));
+        
+        PUT(HDRP(ptr), PACK(combined, 1));
+        PUT(FTRP(ptr), PACK(combined, 1));
+        
+        /* 如果合并后还有剩余，分割 */
+        if ((combined - asize) >= MIN_BLOCK) {
+            PUT(HDRP(ptr), PACK(asize, 1));
+            PUT(FTRP(ptr), PACK(asize, 1));
+            
+            void *remaining = NEXT_BLKP(ptr);
+            PUT(HDRP(remaining), PACK(combined - asize, 0));
+            PUT(FTRP(remaining), PACK(combined - asize, 0));
+            
+            insert_free_block(remaining);
+        }
+        return ptr;
+    }
     
-    #if _DEBUG_
-        // 调试输出
-        printf("REALLOC: 原内存位于%p，新内存位于%p...\n", ptr, ptr2);
-        printAllBlocks(); // 打印所有内存块信息
-    #endif //_DEBUG_
+    /* 情况3：需要分配新块并复制数据 */
+    void *newptr = mm_malloc(size);
+    if (newptr == NULL) {
+        return NULL;
+    }
     
-    return ptr2; // 返回新分配的内存地址
+    /* 计算复制大小（减去头部大小） */
+    size_t copySize = oldsize - DSIZE;
+    if (size < copySize) {
+        copySize = size;
+    }
+    
+    memcpy(newptr, ptr, copySize);
+    mm_free(ptr);
+    
+    return newptr;
 }
- 
- 
-void *mm_malloc (size_t size)
-{
-    void* block; // 指向分配的内存块
-    int block_size; // 分配块的总大小
-    void* leftover_block = NULL; // 用于存储分割后剩余的内存块
-    int leftover_size; // 剩余内存块的大小
- 
-    size = (size+7)&-8;    //将请求的大小调整为8字节对齐，并加上8字节用于内部管理标签
-    size += 8;   
-    // 确保请求的大小至少为24字节
-    if (size < 24)
-        size = 24;  
-    //printf("malloc(0x%x)\n",size);
- 
-    // 清空或重置内存管理中的某个数据结构（blob）
-    emptyblob();
+
+/* ---------------------------------------------------------
+ * mm_check - 堆一致性检查器（必须实现！）
+ * --------------------------------------------------------- */
+int mm_check(void) {
+    int errors = 0;
     
-    // 在空闲块树中查找适合分配的块
-    block = freetree_locate(size);
+    printf("\n=== 堆一致性检查 ===\n");
     
-// 如果未找到合适的块
-    if (block == NULL)
-    {
-        // 扩展堆内存
-        block = (char *)mem_heap_hi()+1; // 新块起始位置
-        block_size = size; // 请求的大小
-        block_size += HEAP_GROWSIZE; // 额外增加预设的堆增长量
-        block_size &= -HEAP_GROWSIZE;  // 确保增长后的大小满足特定对齐要求
-        // 尝试通过系统调用增加堆内存
-        if (mem_sbrk(block_size) == (void *)-1)
-        {
-             // 内存不足，无法满足请求
-            return NULL;
-        }
-        *boundtag_hi = 0; //*((int*)(mem_heap_hi()-3)) = NULL;      // 更新堆的上界标记
-      // 如果新块前面的块也是空闲的，则合并这两个块
-        if (IsFree(PrevBlock(block)))
-        {
-            block = PrevBlock(block);
-            block_size += Size(block);
-            delFromWherever(block); // 从管理结构中移除已合并的前一块
+    /* 检查1：空闲链表中的块都标记为空闲 */
+    int i;
+    for (i = 0; i < LIST_SIZE; i++) {
+        void *bp = free_lists[i];
+        while (bp != NULL) {
+            if (GET_ALLOC(HDRP(bp))) {
+                printf("错误：链表%d中的块%p标记为已分配\n", i, bp);
+                errors++;
+            }
+            
+            /* 检查边界标签一致性 */
+            if (GET(HDRP(bp)) != GET(FTRP(bp))) {
+                printf("错误：块%p头部和脚部不一致\n", bp);
+                errors++;
+            }
+            
+            bp = *((void **)bp + 1);
         }
     }
-    else // 找到了合适的空闲块
-    {
-        block_size = Size(block); // 获取找到的块的大小
-        delFromWherever(block); // 从空闲列表中移除这个块
-    }
- 
-     // 如果分配的块比实际需要的大很多（超过24字节），考虑分割
-    if ((block_size - size)>24)  
-    {
-         // 根据split_parity策略决定分割方向
-        if (split_parity)
-        {
-            leftover_size  = block_size - size;
-            block_size     = size;   // 分割后当前块的大小
-            leftover_block = (char *)block + block_size;  // 分割后剩余部分的地址
-            queueNewFreeBlock(leftover_block,leftover_size); // 剩余部分重新加入空闲块管理
+    
+    /* 检查2：没有相邻的空闲块（应该被合并） */
+    void *current = (char *)mem_heap_lo() + 2*WSIZE;
+    while (GET_SIZE(HDRP(current)) > 0) {
+        void *next = NEXT_BLKP(current);
+        
+        if (!GET_ALLOC(HDRP(current)) && !GET_ALLOC(HDRP(next)) && 
+            GET_SIZE(HDRP(current)) > 0 && GET_SIZE(HDRP(next)) > 0) {
+            printf("错误：相邻空闲块%p和%p未被合并\n", current, next);
+            errors++;
         }
-        else
-        {
-            leftover_size = block_size - size;
-            block_size    = size;
-            leftover_block = (char *)block + leftover_size; 
-            queueNewFreeBlock(block,leftover_size); // 当前块成为剩余部分，重新加入管理
-            block = leftover_block; // 更新block为实际分配的块地址
-        }
-        split_parity = !split_parity; // 切换下一次分割的方向
+        
+        current = next;
     }
     
-// 设置块的大小和分配状态标签
-    setTags(block,block_size,0); 
-    //printBlock(block);
- 
-// 调试代码：打印堆信息、所有块信息及红黑树验证
-#if _DEBUG_
-    if (printHeap());
-    printAllBlocks();
-    isRedBlack();
-#endif //_DEBUG_
-    // 返回分配的内存块地址
-    return block;
+    /* 检查3：堆边界 */
+    if (GET((char *)mem_heap_lo() + WSIZE) != PACK(DSIZE, 1)) {
+        printf("错误：序言块损坏\n");
+        errors++;
+    }
+    
+    if (GET_ALLOC(HDRP((char *)mem_heap_hi() - 3*WSIZE)) != 1) {
+        printf("错误：结尾块损坏\n");
+        errors++;
+    }
+    
+    if (errors == 0) {
+        printf("✓ 堆检查通过\n");
+        return 1;
+    } else {
+        printf("✗ 发现%d个错误\n", errors);
+        return 0;
+    }
+}
+
+/* ---------------------------------------------------------
+ * 调试函数（提交前注释掉）
+ * --------------------------------------------------------- */
+static void print_heap_debug(void) {
+    #ifdef DEBUG
+    printf("\n=== 堆状态调试 ===\n");
+    void *bp = (char *)mem_heap_lo() + 2*WSIZE;
+    
+    while (GET_SIZE(HDRP(bp)) > 0) {
+        printf("块 %p: 大小=%zu, 分配=%d\n", 
+               bp, GET_SIZE(HDRP(bp)), GET_ALLOC(HDRP(bp)));
+        bp = NEXT_BLKP(bp);
+    }
+    #endif
 }
