@@ -1,203 +1,137 @@
 /*
- * mm-naive.c - The fastest, least memory-efficient malloc package.
+ * mm.c - 基于分离空闲链表的高效内存分配器
  * 
- * In this naive approach, a block is allocated by simply incrementing
- * the brk pointer.  A block is pure payload. There are no headers or
- * footers.  Blocks are never coalesced or reused. Realloc is
- * implemented directly using mm_malloc and mm_free.
- *
- * NOTE TO STUDENTS: Replace this header comment with your own header
- * comment that gives a high level description of your solution.
+ * 使用隐式边界标记和分离适配策略
+ * 空闲块按大小分类到不同的链表中
  */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
 #include <string.h>
 
-#include "mm.h"
 #include "memlib.h"
+#include "mm.h"
 
-/*********************************************************
- * 团队信息 - 必须修改为你自己的信息！
- ********************************************************/
+/* 团队信息 */
 team_t team = {
-    /* 团队名 */
-    "TJU_DREAM",
-    /* 成员1姓名 */
-    "LIU YuXin",
-    /* 成员1邮箱 */
-    "xinghan830@qq.com",
-    /* 成员2姓名（如果没有则留空） */
+    "TJU Memory Allocator",
+    "Student",
+    "student@tju.edu.cn",
     "",
-    /* 成员2邮箱（如果没有则留空） */
     ""
 };
 
-#define WSIZE       4       /* 字大小 (4 bytes) */
-#define DSIZE       8       /* 双字大小 (8 bytes) */
-#define CHUNKSIZE   (1<<10) /* 改为 1KB 扩展！这是关键 (1024 bytes) */
-#define MIN_BLOCK   32      /* 提高分割阈值 (bytes) */
-#define LIST_SIZE   10      /* 分离空闲链表数量 */
+/* 基本常数和宏定义 */
+#define WSIZE       4       /* 字大小（字节） */
+#define DSIZE       8       /* 双字大小（字节） */
+#define CHUNKSIZE  (1<<12)  /* 扩展堆时的初始块大小 */
 
-#define MAX(x, y)   ((x) > (y) ? (x) : (y))
+#define MAX(x, y) ((x) > (y)? (x) : (y))
+
+/* 将大小向上舍入到最近的8的倍数 */
 #define ALIGN(size) (((size) + (DSIZE-1)) & ~(DSIZE-1))
 
-/* ---------------------------------------------------------
- * 宏定义 - 内存操作
- * --------------------------------------------------------- */
-#define PACK(size, alloc)   ((size) | (alloc))
-#define GET(p)              (*(unsigned int *)(p))
-#define PUT(p, val)         (*(unsigned int *)(p) = (val))
+/* 包大小和已分配位到字中 */
+#define PACK(size, alloc)  ((size) | (alloc))
 
-#define GET_SIZE(p)         (GET(p) & ~0x7)
-#define GET_ALLOC(p)        (GET(p) & 0x1)
+/* 在地址p处读写一个字 */
+#define GET(p)       (*(unsigned int *)(p))
+#define PUT(p, val)  (*(unsigned int *)(p) = (val))
 
-#define HDRP(bp)            ((char *)(bp) - WSIZE)
-#define FTRP(bp)            ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
-#define NEXT_BLKP(bp)       ((char *)(bp) + GET_SIZE(HDRP(bp)))
-#define PREV_BLKP(bp)       ((char *)(bp) - GET_SIZE((char *)(bp) - DSIZE))
+/* 从地址p处读取大小和已分配位 */
+#define GET_SIZE(p)  (GET(p) & ~0x7)
+#define GET_ALLOC(p) (GET(p) & 0x1)
 
-/* ---------------------------------------------------------
- * 分离空闲链表操作
- * --------------------------------------------------------- */
-static void *free_lists[LIST_SIZE] = {NULL};
+/* 给定块指针bp，计算其头部和尾部地址 */
+#define HDRP(bp)       ((char *)(bp) - WSIZE)
+#define FTRP(bp)       ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
 
-/* 根据大小选择链表索引 */
-static int get_list_index(size_t size) {
-    if (size <= 32) return 0;
-    if (size <= 64) return 1;
-    if (size <= 128) return 2;
-    if (size <= 256) return 3;
-    if (size <= 512) return 4;
-    if (size <= 1024) return 5;
-    if (size <= 2048) return 6;
-    if (size <= 4096) return 7;
-    if (size <= 8192) return 8;
-    return 9;  /* 大块 */
-}
+/* 给定块指针bp，计算下一个和上一个块的地址 */
+#define NEXT_BLKP(bp)  ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE)))
+#define PREV_BLKP(bp)  ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
-/* 插入空闲块到链表头部 */
-static void insert_free_block(void *bp) {
-    size_t size = GET_SIZE(HDRP(bp));
-    int index = get_list_index(size);
-    
-    /* 设置前驱和后继指针（存储在空闲块的前8字节） */
-    *(void **)bp = NULL;                     /* 前驱指针 */
-    *((void **)bp + 1) = free_lists[index];  /* 后继指针 */
-    
-    if (free_lists[index] != NULL) {
-        *(void **)free_lists[index] = bp;    /* 更新原链表头的前驱 */
-    }
-    
-    free_lists[index] = bp;                  /* 更新链表头 */
-}
+/* 分离空闲链表相关定义 */
+#define SEGLIST_SIZE 12  /* 分离链表数量 */
+#define MIN_BLOCK_SIZE 16 /* 最小块大小 */
 
-/* 从链表中移除空闲块 */
-static void remove_free_block(void *bp) {
-    size_t size = GET_SIZE(HDRP(bp));
-    int index = get_list_index(size);
-    
-    void *prev = *(void **)bp;               /* 前驱 */
-    void *next = *((void **)bp + 1);         /* 后继 */
-    
-    if (prev != NULL) {
-        *((void **)prev + 1) = next;         /* 前驱的后继指向后继 */
-    } else {
-        free_lists[index] = next;            /* 更新链表头 */
-    }
-    
-    if (next != NULL) {
-        *(void **)next = prev;               /* 后继的前驱指向前驱 */
-    }
-}
+/* 获取对应大小的链表索引 */
+#define GET_SEGLIST_INDEX(size) \
+    ((size) <= 32 ? 0 : \
+     (size) <= 64 ? 1 : \
+     (size) <= 128 ? 2 : \
+     (size) <= 256 ? 3 : \
+     (size) <= 512 ? 4 : \
+     (size) <= 1024 ? 5 : \
+     (size) <= 2048 ? 6 : \
+     (size) <= 4096 ? 7 : \
+     (size) <= 8192 ? 8 : \
+     (size) <= 16384 ? 9 : \
+     (size) <= 32768 ? 10 : 11)
 
-/* ---------------------------------------------------------
- * 私有函数声明
- * --------------------------------------------------------- */
-static void *extend_heap(size_t size);
+/* 全局变量 */
+static char *heap_listp = NULL;  /* 指向序言块 */
+static void *segregated_free_lists[SEGLIST_SIZE] = {NULL};  /* 分离空闲链表 */
+
+/* 函数原型 */
+static void *extend_heap(size_t words);
 static void *coalesce(void *bp);
 static void *find_fit(size_t asize);
 static void place(void *bp, size_t asize);
-static void print_heap_debug(void);  /* 调试用 */
+static void add_to_free_list(void *bp);
+static void remove_from_free_list(void *bp);
+static void print_free_lists(void);
 
-/* ---------------------------------------------------------
- * mm_init - 初始化堆
- * --------------------------------------------------------- */
-int mm_init(void) {
-    /* 创建初始堆结构 */
-    char *heap_start;
-    if ((heap_start = mem_sbrk(4 * WSIZE)) == (void *)-1) {
+/*
+ * mm_init - 初始化内存分配器
+ * 成功返回0，失败返回-1
+ */
+int mm_init(void)
+{
+    int i;
+    
+    /* 创建初始的空堆 */
+    if ((heap_listp = mem_sbrk(4*WSIZE)) == (void *)-1)
         return -1;
-    }
     
-    /* 初始化堆结构：填充 + 序言块 + 结尾块 */
-    PUT(heap_start, 0);                           /* 对齐填充 */
-    PUT(heap_start + WSIZE, PACK(DSIZE, 1));      /* 序言头 */
-    PUT(heap_start + 2*WSIZE, PACK(DSIZE, 1));    /* 序言尾 */
-    PUT(heap_start + 3*WSIZE, PACK(0, 1));        /* 结尾块 */
+    PUT(heap_listp, 0);                             /* 对齐填充 */
+    PUT(heap_listp + (1*WSIZE), PACK(DSIZE, 1));    /* 序言头 */
+    PUT(heap_listp + (2*WSIZE), PACK(DSIZE, 1));    /* 序言尾 */
+    PUT(heap_listp + (3*WSIZE), PACK(0, 1));        /* 结尾块 */
     
-    /* 初始化空闲链表 */
-    int i ;
-    for (i = 0; i < LIST_SIZE; i++) {
-        free_lists[i] = NULL;
-    }
+    /* 初始化分离空闲链表 */
+    for (i = 0; i < SEGLIST_SIZE; i++)
+        segregated_free_lists[i] = NULL;
     
-    /* 扩展堆获取初始空闲块 */
-    if (extend_heap(CHUNKSIZE) == NULL) {
+    heap_listp += (2*WSIZE);  /* 指向第一个块（序言块之后） */
+    
+    /* 用空闲块扩展空堆 */
+    if (extend_heap(CHUNKSIZE/WSIZE) == NULL)
         return -1;
-    }
     
     return 0;
 }
 
-/* ---------------------------------------------------------
- * extend_heap - 扩展堆
- * --------------------------------------------------------- */
-static void *extend_heap(size_t size) {
+/*
+ * mm_malloc - 分配指定大小的内存块
+ * 总是返回8字节对齐的地址
+ */
+void *mm_malloc(size_t size)
+{
+    size_t asize;      /* 调整后的块大小 */
+    size_t extendsize; /* 扩展堆的大小 */
     char *bp;
     
-    /* 对齐大小 */
-    size = ALIGN(size);
-    
-    /* 请求更多堆空间 */
-    if ((bp = mem_sbrk(size)) == (void *)-1) {
+    /* 忽略大小为0的请求 */
+    if (size == 0)
         return NULL;
-    }
     
-    /* 初始化新空闲块 */
-    PUT(HDRP(bp), PACK(size, 0));         /* 头部 */
-    PUT(FTRP(bp), PACK(size, 0));         /* 脚部 */
-    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1)); /* 新结尾块 */
-    
-    /* 合并前面的空闲块（如果有） */
-    bp = coalesce(bp);
-    
-    /* 插入空闲链表 */
-    insert_free_block(bp);
-    
-    return bp;
-}
-
-/* ---------------------------------------------------------
- * mm_malloc - 分配内存
- * --------------------------------------------------------- */
-void *mm_malloc(size_t size) {
-    size_t asize;      /* 调整后的大小 */
-    size_t extendsize; /* 需要扩展的大小 */
-    char *bp;
-    
-    /* 处理零大小请求 */
-    if (size == 0) {
-        return NULL;
-    }
-    
-    /* 调整大小：头部8字节 + 对齐 */
-    if (size <= DSIZE) {
-        asize = MIN_BLOCK;              /* 最小块：16字节 */
-    } else {
-        asize = ALIGN(size + DSIZE);    /* 大小 + 头部/脚部 */
-    }
+    /* 调整块大小以包括开销和对齐要求 */
+    if (size <= DSIZE)
+        asize = 2*DSIZE;  /* 最小块大小 */
+    else
+        asize = DSIZE * ((size + (DSIZE) + (DSIZE-1)) / DSIZE);
     
     /* 在空闲链表中搜索合适的块 */
     if ((bp = find_fit(asize)) != NULL) {
@@ -207,295 +141,397 @@ void *mm_malloc(size_t size) {
     
     /* 没有找到合适的块，扩展堆 */
     extendsize = MAX(asize, CHUNKSIZE);
-    if ((bp = extend_heap(extendsize)) == NULL) {
+    if ((bp = extend_heap(extendsize/WSIZE)) == NULL)
         return NULL;
-    }
     
     place(bp, asize);
     return bp;
 }
 
-/* ---------------------------------------------------------
- * find_fit - 最佳适配搜索
- * --------------------------------------------------------- */
-static void *find_fit(size_t asize) {
-    int start_index = get_list_index(asize);
-    
-    /* 从对应大小类开始搜索 */
-    int i;
-    for (i = start_index; i < LIST_SIZE; i++) {
-        void *bp = free_lists[i];
-        
-        /* 在该链表中搜索最佳适配 */
-        while (bp != NULL) {
-            size_t block_size = GET_SIZE(HDRP(bp));
-            
-            if (block_size >= asize) {
-                /* 找到合适的块，返回 */
-                return bp;
-            }
-            bp = *((void **)bp + 1);  /* 下一个块 */
-        }
-    }
-    
-    return NULL;  /* 没有找到合适的块 */
-}
-
-/* ---------------------------------------------------------
- * place - 放置分配块（分割策略）
- * --------------------------------------------------------- */
-static void place(void *bp, size_t asize) {
-    size_t block_size = GET_SIZE(HDRP(bp));
-    
-    /* 从空闲链表中移除 */
-    remove_free_block(bp);
-    
-    /* 计算剩余空间 */
-    size_t remaining = block_size - asize;
-    
-    if (remaining >= MIN_BLOCK) {
-        /* 分割块：前面部分分配，后面部分空闲 */
-        PUT(HDRP(bp), PACK(asize, 1));
-        PUT(FTRP(bp), PACK(asize, 1));
-        
-        /* 创建剩余的空闲块 */
-        void *remaining_bp = NEXT_BLKP(bp);
-        PUT(HDRP(remaining_bp), PACK(remaining, 0));
-        PUT(FTRP(remaining_bp), PACK(remaining, 0));
-        
-        /* 插入剩余块到空闲链表 */
-        insert_free_block(remaining_bp);
-    } else {
-        /* 不分割，使用整个块 */
-        PUT(HDRP(bp), PACK(block_size, 1));
-        PUT(FTRP(bp), PACK(block_size, 1));
-    }
-}
-
-/* ---------------------------------------------------------
- * mm_free - 释放内存
- * --------------------------------------------------------- */
-void mm_free(void *ptr) {
-    if (ptr == NULL) {
-        return;
-    }
-    
-    size_t size = GET_SIZE(HDRP(ptr));
-    
-    /* 标记为空闲 */
-    PUT(HDRP(ptr), PACK(size, 0));
-    PUT(FTRP(ptr), PACK(size, 0));
-    
-    /* 合并相邻的空闲块 */
-    ptr = coalesce(ptr);
-    
-    /* 插入空闲链表 */
-    insert_free_block(ptr);
-}
-
-/* ---------------------------------------------------------
- * coalesce - 合并相邻空闲块
- * --------------------------------------------------------- */
-static void *coalesce(void *bp) {
-    void *prev = PREV_BLKP(bp);
-    void *next = NEXT_BLKP(bp);
-    
-    int prev_alloc = GET_ALLOC(HDRP(prev));
-    int next_alloc = GET_ALLOC(HDRP(next));
+/*
+ * mm_free - 释放之前分配的块
+ */
+void mm_free(void *bp)
+{
     size_t size = GET_SIZE(HDRP(bp));
     
-    /* 情况1：前后都已分配，不合并 */
-    if (prev_alloc && next_alloc) {
-        return bp;
-    }
+    /* 标记块为空闲 */
+    PUT(HDRP(bp), PACK(size, 0));
+    PUT(FTRP(bp), PACK(size, 0));
     
-    /* 情况2：前已分配，后空闲 */
-    if (prev_alloc && !next_alloc) {
-        remove_free_block(next);
-        size += GET_SIZE(HDRP(next));
-        PUT(HDRP(bp), PACK(size, 0));
-        PUT(FTRP(bp), PACK(size, 0));
-    }
+    /* 添加到空闲链表 */
+    add_to_free_list(bp);
     
-    /* 情况3：前空闲，后已分配 */
-    else if (!prev_alloc && next_alloc) {
-        remove_free_block(prev);
-        size += GET_SIZE(HDRP(prev));
-        PUT(FTRP(bp), PACK(size, 0));
-        PUT(HDRP(prev), PACK(size, 0));
-        bp = prev;
-    }
-    
-    /* 情况4：前后都空闲 */
-    else if (!prev_alloc && !next_alloc) {
-        remove_free_block(prev);
-        remove_free_block(next);
-        size += GET_SIZE(HDRP(prev)) + GET_SIZE(HDRP(next));
-        PUT(HDRP(prev), PACK(size, 0));
-        PUT(FTRP(next), PACK(size, 0));
-        bp = prev;
-    }
-    
-    return bp;
+    /* 尝试合并相邻的空闲块 */
+    coalesce(bp);
 }
 
-/* ---------------------------------------------------------
- * mm_realloc - 重新分配内存（优化版）
- * --------------------------------------------------------- */
-void *mm_realloc(void *ptr, size_t size) {
-    if (ptr == NULL) {
+/*
+ * mm_realloc - 重新分配内存块
+ * 实现策略：如果可能，原地扩展；否则分配新块并复制数据
+ */
+void *mm_realloc(void *ptr, size_t size)
+{
+    void *oldptr = ptr;
+    void *newptr;
+    size_t copySize;
+    size_t asize;
+    
+    /* 特殊情况处理 */
+    if (ptr == NULL)
         return mm_malloc(size);
-    }
     
     if (size == 0) {
         mm_free(ptr);
         return NULL;
     }
     
-    /* 计算新大小 */
-    size_t asize;
-    if (size <= DSIZE) {
-        asize = MIN_BLOCK;
-    } else {
-        asize = ALIGN(size + DSIZE);
-    }
+    /* 计算调整后的大小 */
+    if (size <= DSIZE)
+        asize = 2*DSIZE;
+    else
+        asize = DSIZE * ((size + (DSIZE) + (DSIZE-1)) / DSIZE);
     
-    /* 获取当前块信息 */
-    size_t oldsize = GET_SIZE(HDRP(ptr));
+    size_t oldsize = GET_SIZE(HDRP(oldptr));
     
-    /* 情况1：当前块足够大 */
-    if (oldsize >= asize) {
+    /* 如果新大小小于等于旧大小，可能可以原地缩小 */
+    if (asize <= oldsize) {
         /* 如果剩余空间足够大，可以分割 */
-        if ((oldsize - asize) >= MIN_BLOCK) {
-            PUT(HDRP(ptr), PACK(asize, 1));
-            PUT(FTRP(ptr), PACK(asize, 1));
+        if (oldsize - asize >= 2*DSIZE) {
+            PUT(HDRP(oldptr), PACK(asize, 1));
+            PUT(FTRP(oldptr), PACK(asize, 1));
             
-            void *remaining = NEXT_BLKP(ptr);
-            PUT(HDRP(remaining), PACK(oldsize - asize, 0));
-            PUT(FTRP(remaining), PACK(oldsize - asize, 0));
+            void *new_block = NEXT_BLKP(oldptr);
+            PUT(HDRP(new_block), PACK(oldsize - asize, 0));
+            PUT(FTRP(new_block), PACK(oldsize - asize, 0));
             
-            insert_free_block(remaining);
+            add_to_free_list(new_block);
+            coalesce(new_block);
         }
-        return ptr;
+        return oldptr;
     }
     
-    /* 情况2：可以与后面的空闲块合并 */
-    void *next = NEXT_BLKP(ptr);
-    if (!GET_ALLOC(HDRP(next)) && 
-        (oldsize + GET_SIZE(HDRP(next))) >= asize) {
+    /* 尝试向后合并（与后面的空闲块合并） */
+    size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLKP(oldptr)));
+    size_t next_size = GET_SIZE(HDRP(NEXT_BLKP(oldptr)));
+    
+    if (!next_alloc && (oldsize + next_size >= asize)) {
+        /* 从空闲链表中移除下一个块 */
+        remove_from_free_list(NEXT_BLKP(oldptr));
         
-        remove_free_block(next);
-        size_t combined = oldsize + GET_SIZE(HDRP(next));
+        /* 合并两个块 */
+        PUT(HDRP(oldptr), PACK(oldsize + next_size, 1));
+        PUT(FTRP(oldptr), PACK(oldsize + next_size, 1));
         
-        PUT(HDRP(ptr), PACK(combined, 1));
-        PUT(FTRP(ptr), PACK(combined, 1));
-        
-        /* 如果合并后还有剩余，分割 */
-        if ((combined - asize) >= MIN_BLOCK) {
-            PUT(HDRP(ptr), PACK(asize, 1));
-            PUT(FTRP(ptr), PACK(asize, 1));
+        /* 如果合并后仍有剩余空间，分割 */
+        if (oldsize + next_size - asize >= 2*DSIZE) {
+            PUT(HDRP(oldptr), PACK(asize, 1));
+            PUT(FTRP(oldptr), PACK(asize, 1));
             
-            void *remaining = NEXT_BLKP(ptr);
-            PUT(HDRP(remaining), PACK(combined - asize, 0));
-            PUT(FTRP(remaining), PACK(combined - asize, 0));
+            void *new_block = NEXT_BLKP(oldptr);
+            PUT(HDRP(new_block), PACK(oldsize + next_size - asize, 0));
+            PUT(FTRP(new_block), PACK(oldsize + next_size - asize, 0));
             
-            insert_free_block(remaining);
+            add_to_free_list(new_block);
+            coalesce(new_block);
         }
-        return ptr;
+        return oldptr;
     }
     
-    /* 情况3：需要分配新块并复制数据 */
-    void *newptr = mm_malloc(size);
-    if (newptr == NULL) {
+    /* 尝试向前合并（与前面的空闲块合并） */
+    size_t prev_alloc = GET_ALLOC(HDRP(PREV_BLKP(oldptr)));
+    size_t prev_size = GET_SIZE(HDRP(PREV_BLKP(oldptr)));
+    
+    if (!prev_alloc && (prev_size + oldsize >= asize)) {
+        void *prev_block = PREV_BLKP(oldptr);
+        
+        /* 从空闲链表中移除前一个块 */
+        remove_from_free_list(prev_block);
+        
+        /* 将数据前移 */
+        memmove(prev_block, oldptr, oldsize - DSIZE);
+        
+        /* 合并两个块 */
+        PUT(HDRP(prev_block), PACK(prev_size + oldsize, 1));
+        PUT(FTRP(prev_block), PACK(prev_size + oldsize, 1));
+        
+        /* 如果合并后仍有剩余空间，分割 */
+        if (prev_size + oldsize - asize >= 2*DSIZE) {
+            PUT(HDRP(prev_block), PACK(asize, 1));
+            PUT(FTRP(prev_block), PACK(asize, 1));
+            
+            void *new_block = NEXT_BLKP(prev_block);
+            PUT(HDRP(new_block), PACK(prev_size + oldsize - asize, 0));
+            PUT(FTRP(new_block), PACK(prev_size + oldsize - asize, 0));
+            
+            add_to_free_list(new_block);
+            coalesce(new_block);
+        }
+        return prev_block;
+    }
+    
+    /* 无法原地扩展，分配新块并复制数据 */
+    newptr = mm_malloc(size);
+    if (newptr == NULL)
         return NULL;
-    }
     
-    /* 计算复制大小（减去头部大小） */
-    size_t copySize = oldsize - DSIZE;
-    if (size < copySize) {
+    copySize = oldsize - DSIZE;  /* 排除头部开销 */
+    if (size < copySize)
         copySize = size;
-    }
     
-    memcpy(newptr, ptr, copySize);
-    mm_free(ptr);
+    memcpy(newptr, oldptr, copySize);
+    mm_free(oldptr);
     
     return newptr;
 }
 
-/* ---------------------------------------------------------
- * mm_check - 堆一致性检查器（必须实现！）
- * --------------------------------------------------------- */
-int mm_check(void) {
+/*
+ * mm_check - 堆一致性检查器
+ * 检查各种一致性条件
+ */
+int mm_check(void)
+{
     int errors = 0;
+    char *bp = heap_listp;
+    size_t prev_alloc = 1;  /* 序言块是已分配的 */
     
-    printf("\n=== 堆一致性检查 ===\n");
-    
-    /* 检查1：空闲链表中的块都标记为空闲 */
-    int i;
-    for (i = 0; i < LIST_SIZE; i++) {
-        void *bp = free_lists[i];
-        while (bp != NULL) {
-            if (GET_ALLOC(HDRP(bp))) {
-                printf("错误：链表%d中的块%p标记为已分配\n", i, bp);
-                errors++;
-            }
-            
-            /* 检查边界标签一致性 */
-            if (GET(HDRP(bp)) != GET(FTRP(bp))) {
-                printf("错误：块%p头部和脚部不一致\n", bp);
-                errors++;
-            }
-            
-            bp = *((void **)bp + 1);
-        }
+    /* 检查1: 堆边界 */
+    if (GET_SIZE(HDRP(heap_listp)) != DSIZE || !GET_ALLOC(HDRP(heap_listp))) {
+        printf("错误: 序言块损坏\n");
+        errors++;
     }
     
-    /* 检查2：没有相邻的空闲块（应该被合并） */
-    void *current = (char *)mem_heap_lo() + 2*WSIZE;
-    while (GET_SIZE(HDRP(current)) > 0) {
-        void *next = NEXT_BLKP(current);
+    /* 检查2: 块连续性 */
+    while (GET_SIZE(HDRP(bp)) > 0) {
+        size_t size = GET_SIZE(HDRP(bp));
+        size_t alloc = GET_ALLOC(HDRP(bp));
         
-        if (!GET_ALLOC(HDRP(current)) && !GET_ALLOC(HDRP(next)) && 
-            GET_SIZE(HDRP(current)) > 0 && GET_SIZE(HDRP(next)) > 0) {
-            printf("错误：相邻空闲块%p和%p未被合并\n", current, next);
+        /* 检查头部和尾部是否匹配 */
+        if (GET(HDRP(bp)) != GET(FTRP(bp))) {
+            printf("错误: 块在%p处头部/尾部不匹配\n", bp);
             errors++;
         }
         
-        current = next;
+        /* 检查对齐 */
+        if (size % DSIZE != 0) {
+            printf("错误: 块在%p处大小未对齐\n", bp);
+            errors++;
+        }
+        
+        /* 检查是否有连续的空闲块（应该被合并） */
+        if (!alloc && !prev_alloc) {
+            printf("错误: 在%p处有相邻的空闲块（应该被合并）\n", bp);
+            errors++;
+        }
+        
+        prev_alloc = alloc;
+        bp = NEXT_BLKP(bp);
     }
     
-    /* 检查3：堆边界 */
-    if (GET((char *)mem_heap_lo() + WSIZE) != PACK(DSIZE, 1)) {
-        printf("错误：序言块损坏\n");
+    /* 检查结尾块 */
+    if (GET_SIZE(HDRP(bp)) != 0 || !GET_ALLOC(HDRP(bp))) {
+        printf("错误: 结尾块损坏\n");
         errors++;
     }
     
-    if (GET_ALLOC(HDRP((char *)mem_heap_hi() - 3*WSIZE)) != 1) {
-        printf("错误：结尾块损坏\n");
-        errors++;
+    /* 检查3: 空闲链表一致性 */
+    int i;
+    for (i = 0; i < SEGLIST_SIZE; i++) {
+        void *current = segregated_free_lists[i];
+        while (current != NULL) {
+            /* 检查块是否标记为空闲 */
+            if (GET_ALLOC(HDRP(current))) {
+                printf("错误: 空闲链表中的块在%p处标记为已分配\n", current);
+                errors++;
+            }
+            
+            /* 检查下一个指针是否有效 */
+            char *next = *((char **)current);
+            if (next != NULL && (next < (char *)mem_heap_lo() || next > (char *)mem_heap_hi())) {
+                printf("错误: 在%p处的空闲块有无效的next指针\n", current);
+                errors++;
+            }
+            
+            current = *((void **)current);
+        }
     }
     
-    if (errors == 0) {
-        printf("✓ 堆检查通过\n");
-        return 1;
+    return errors == 0;
+}
+
+/*========== 辅助函数 ==========*/
+
+/*
+ * extend_heap - 扩展堆并返回新空闲块的指针
+ */
+static void *extend_heap(size_t words)
+{
+    char *bp;
+    size_t size;
+    
+    /* 为对齐分配偶数个words */
+    size = (words % 2) ? (words+1) * WSIZE : words * WSIZE;
+    
+    if ((long)(bp = mem_sbrk(size)) == -1)
+        return NULL;
+    
+    /* 初始化空闲块头部/尾部和结尾块 */
+    PUT(HDRP(bp), PACK(size, 0));          /* 空闲块头部 */
+    PUT(FTRP(bp), PACK(size, 0));          /* 空闲块尾部 */
+    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1));  /* 新的结尾块 */
+    
+    /* 合并前面的块（如果是空闲的） */
+    return coalesce(bp);
+}
+
+/*
+ * coalesce - 合并相邻的空闲块
+ */
+static void *coalesce(void *bp)
+{
+    size_t prev_alloc = GET_ALLOC(HDRP(PREV_BLKP(bp)));
+    size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLKP(bp)));
+    size_t size = GET_SIZE(HDRP(bp));
+    
+    if (prev_alloc && next_alloc) {          /* 情况1: 前后都已分配 */
+        add_to_free_list(bp);
+        return bp;
+    }
+    else if (prev_alloc && !next_alloc) {    /* 情况2: 前面已分配，后面空闲 */
+        remove_from_free_list(NEXT_BLKP(bp));
+        size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
+        PUT(HDRP(bp), PACK(size, 0));
+        PUT(FTRP(bp), PACK(size, 0));
+        add_to_free_list(bp);
+    }
+    else if (!prev_alloc && next_alloc) {    /* 情况3: 前面空闲，后面已分配 */
+        remove_from_free_list(PREV_BLKP(bp));
+        size += GET_SIZE(HDRP(PREV_BLKP(bp)));
+        PUT(FTRP(bp), PACK(size, 0));
+        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+        bp = PREV_BLKP(bp);
+        add_to_free_list(bp);
+    }
+    else {                                   /* 情况4: 前后都空闲 */
+        remove_from_free_list(PREV_BLKP(bp));
+        remove_from_free_list(NEXT_BLKP(bp));
+        size += GET_SIZE(HDRP(PREV_BLKP(bp))) + GET_SIZE(HDRP(NEXT_BLKP(bp)));
+        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+        PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
+        bp = PREV_BLKP(bp);
+        add_to_free_list(bp);
+    }
+    
+    return bp;
+}
+
+/*
+ * find_fit - 在空闲链表中寻找合适的块
+ * 使用首次适配策略
+ */
+static void *find_fit(size_t asize)
+{
+    int index = GET_SEGLIST_INDEX(asize);
+    
+    /* 在当前及更大的链表中搜索 */
+    int i;
+    for (i = index; i < SEGLIST_SIZE; i++) {
+        void *current = segregated_free_lists[i];
+        
+        while (current != NULL) {
+            if (GET_SIZE(HDRP(current)) >= asize)
+                return current;
+            
+            current = *((void **)current);
+        }
+    }
+    
+    return NULL;  /* 未找到合适块 */
+}
+
+/*
+ * place - 在块bp处分配大小为asize的内存
+ * 如果剩余空间足够大，分割块
+ */
+static void place(void *bp, size_t asize)
+{
+    size_t csize = GET_SIZE(HDRP(bp));
+    
+    /* 从空闲链表中移除 */
+    remove_from_free_list(bp);
+    
+    if ((csize - asize) >= (2*DSIZE)) {
+        /* 分割块 */
+        PUT(HDRP(bp), PACK(asize, 1));
+        PUT(FTRP(bp), PACK(asize, 1));
+        
+        void *new_bp = NEXT_BLKP(bp);
+        PUT(HDRP(new_bp), PACK(csize - asize, 0));
+        PUT(FTRP(new_bp), PACK(csize - asize, 0));
+        
+        /* 将剩余部分添加到空闲链表 */
+        add_to_free_list(new_bp);
+        coalesce(new_bp);
     } else {
-        printf("✗ 发现%d个错误\n", errors);
-        return 0;
+        /* 分配整个块 */
+        PUT(HDRP(bp), PACK(csize, 1));
+        PUT(FTRP(bp), PACK(csize, 1));
     }
 }
 
-/* ---------------------------------------------------------
- * 调试函数（提交前注释掉）
- * --------------------------------------------------------- */
-static void print_heap_debug(void) {
-    #ifdef DEBUG
-    printf("\n=== 堆状态调试 ===\n");
-    void *bp = (char *)mem_heap_lo() + 2*WSIZE;
+/*
+ * add_to_free_list - 将空闲块添加到分离链表中
+ */
+static void add_to_free_list(void *bp)
+{
+    size_t size = GET_SIZE(HDRP(bp));
+    int index = GET_SEGLIST_INDEX(size);
     
-    while (GET_SIZE(HDRP(bp)) > 0) {
-        printf("块 %p: 大小=%zu, 分配=%d\n", 
-               bp, GET_SIZE(HDRP(bp)), GET_ALLOC(HDRP(bp)));
-        bp = NEXT_BLKP(bp);
+    /* 将bp插入到链表头部 */
+    *((void **)bp) = segregated_free_lists[index];
+    segregated_free_lists[index] = bp;
+}
+
+/*
+ * remove_from_free_list - 从分离链表中移除空闲块
+ */
+static void remove_from_free_list(void *bp)
+{
+    size_t size = GET_SIZE(HDRP(bp));
+    int index = GET_SEGLIST_INDEX(size);
+    
+    void *current = segregated_free_lists[index];
+    void *prev = NULL;
+    
+    while (current != NULL) {
+        if (current == bp) {
+            if (prev == NULL) {
+                /* 要移除的是链表头 */
+                segregated_free_lists[index] = *((void **)current);
+            } else {
+                *((void **)prev) = *((void **)current);
+            }
+            return;
+        }
+        prev = current;
+        current = *((void **)current);
     }
-    #endif
+}
+
+/*
+ * print_free_lists - 打印所有空闲链表（调试用）
+ */
+static void print_free_lists(void)
+{
+#ifdef DEBUG
+    for (int i = 0; i < SEGLIST_SIZE; i++) {
+        printf("链表%d: ", i);
+        void *current = segregated_free_lists[i];
+        while (current != NULL) {
+            printf("[%p: size=%zu] -> ", current, GET_SIZE(HDRP(current)));
+            current = *((void **)current);
+        }
+        printf("NULL\n");
+    }
+#endif
 }
